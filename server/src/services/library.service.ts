@@ -366,9 +366,11 @@ export class LibraryService extends BaseService {
       return JobStatus.Failed;
     }
 
+    const paths = this.isUploadLibrary(library.id) ? await this.withoutUploads(library.ownerId, job.paths) : job.paths;
+
     const assetImports: Insertable<AssetTable>[] = [];
     await Promise.all(
-      job.paths.map(async (path) => {
+      paths.map(async (path) => {
         try {
           const asset = await this.processEntity(path, library.ownerId, job.libraryId);
           assetImports.push(asset);
@@ -389,6 +391,25 @@ export class LibraryService extends BaseService {
     await this.queuePostSyncJobs(assetIds);
 
     return JobStatus.Success;
+  }
+
+  private isUploadLibrary(libraryId: string) {
+    return this.configRepository.getEnv().storage.uploadLibraryId === libraryId;
+  }
+
+  private async withoutUploads(ownerId: string, paths: string[]) {
+    const pending = await this.moveRepository.getPendingPaths(paths);
+    const uploaded = await this.assetRepository.getUploadPaths(ownerId, paths);
+    const known = new Set([...pending, ...uploaded]);
+    return paths.filter((path) => !known.has(path));
+  }
+
+  private async hasUnavailableImportPath(importPaths: string[], validImportPaths: string[]) {
+    if (validImportPaths.length < importPaths.length) {
+      return true;
+    }
+    const entries = await Promise.all(validImportPaths.map((importPath) => this.storageRepository.readdir(importPath)));
+    return entries.some((names) => names.length === 0);
   }
 
   private async validateImportPath(importPath: string): Promise<ValidateLibraryImportPathResponseDto> {
@@ -597,13 +618,24 @@ export class LibraryService extends BaseService {
       this.logger.warn(`No valid import paths found for library ${library.id}`);
     }
 
+    const isUploadLibrary = this.isUploadLibrary(library.id);
+    if (isUploadLibrary && (await this.hasUnavailableImportPath(library.importPaths, validImportPaths))) {
+      this.logger.error(`Skipping scan of library ${library.id} because an import path is unavailable or empty`);
+      return JobStatus.Failed;
+    }
+
     const startedAt = new Date();
     const files = this.storageRepository.walkOrdered({
       pathsToCrawl: validImportPaths,
       includeHidden: false,
       exclusionPatterns: library.exclusionPatterns,
     });
-    const assets = this.assetRepository.streamLibraryScan(library.id);
+    const assets = this.assetRepository.streamLibraryScan(
+      library.id,
+      isUploadLibrary
+        ? { ownerId: library.ownerId, importPaths: validImportPaths, updatedBefore: startedAt }
+        : undefined,
+    );
 
     this.logger.log(`Starting scan of ${validImportPaths.length} import path(s) for library ${library.id}`);
 

@@ -24,6 +24,16 @@ export class MoveRepository {
       .executeTakeFirst();
   }
 
+  @GenerateSql({ params: [[DummyValue.STRING]] })
+  async getPendingPaths(paths: string[]): Promise<string[]> {
+    const moves = await this.db
+      .selectFrom('move_history')
+      .select('newPath')
+      .where('newPath', '=', sql<string>`any(${paths}::text[])`)
+      .execute();
+    return moves.map(({ newPath }) => newPath);
+  }
+
   update(id: string, entity: Updateable<MoveTable>) {
     return this.db
       .updateTable('move_history')

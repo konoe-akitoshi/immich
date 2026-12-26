@@ -38,6 +38,7 @@ export const newAssetRepositoryMock = (): Mocked<RepositoryInterface<AssetReposi
     deleteFiles: vitest.fn(),
     getLibraryScanPage: vitest.fn(),
     streamLibraryScan: vitest.fn(),
+    getUploadPaths: vitest.fn(),
     setOffline: vitest.fn(),
     setOnline: vitest.fn(),
     updateByLibraryId: vitest.fn(),

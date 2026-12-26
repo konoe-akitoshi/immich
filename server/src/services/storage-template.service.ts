@@ -286,6 +286,26 @@ export class StorageTemplateService extends BaseService {
     });
   }
 
+  private async getUploadLibraryPath(ownerId: string) {
+    const { uploadLibraryId } = this.configRepository.getEnv().storage;
+    if (!uploadLibraryId) {
+      return;
+    }
+
+    const library = await this.libraryRepository.get(uploadLibraryId);
+    if (!library || library.ownerId !== ownerId || library.importPaths.length === 0) {
+      return;
+    }
+
+    const importPath = path.normalize(library.importPaths[0]);
+    const entries = await this.storageRepository.readdir(importPath);
+    if (entries.length === 0) {
+      throw new Error(`Upload library path ${importPath} is empty`);
+    }
+
+    return importPath;
+  }
+
   private async getTemplatePath(
     asset: StorageAsset,
     metadata: MoveAssetMetadata,
@@ -300,7 +320,9 @@ export class StorageTemplateService extends BaseService {
       let extension = getFilenameExtension(source).split('.').pop() as string;
       const sanitized = sanitize(path.basename(filenameWithoutExtension, `.${extension}`));
       extension = extension?.toLowerCase();
-      const rootPath = StorageCore.getLibraryFolder({ id: asset.ownerId, storageLabel });
+      const rootPath =
+        (await this.getUploadLibraryPath(asset.ownerId)) ??
+        StorageCore.getLibraryFolder({ id: asset.ownerId, storageLabel });
 
       switch (extension) {
         case 'jpeg':

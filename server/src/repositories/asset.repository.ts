@@ -174,6 +174,8 @@ const withBoundingBox = <T>(qb: SelectQueryBuilder<DB, 'asset' | 'asset_exif', T
   );
 };
 
+export type LibraryScanUploads = { ownerId: string; importPaths: string[]; updatedBefore: Date };
+
 export type LibraryScanAsset = Awaited<ReturnType<AssetRepository['getLibraryScanPage']>>[number];
 
 @Injectable()
@@ -1120,22 +1122,61 @@ export class AssetRepository {
   }
 
   @GenerateSql({ params: [DummyValue.UUID, DummyValue.STRING] })
-  getLibraryScanPage(libraryId: string, after: string) {
-    return this.db
+  getLibraryScanPage(libraryId: string, after: string, uploads?: LibraryScanUploads) {
+    const page = this.db
       .selectFrom('asset')
       .select(['id', 'originalPath', 'isOffline', 'status', 'fileModifiedAt'])
-      .where('libraryId', '=', libraryId)
-      .where('isExternal', '=', true)
       .where('originalPath', '>', after)
+      .orderBy('originalPath')
+      .limit(JOBS_LIBRARY_PAGINATION_SIZE);
+    const libraryAssets = page.where('libraryId', '=', libraryId).where('isExternal', '=', true);
+    if (!uploads || uploads.importPaths.length === 0) {
+      return libraryAssets.execute();
+    }
+
+    const uploadedAssets = page
+      .where('libraryId', 'is', null)
+      .where('ownerId', '=', asUuid(uploads.ownerId))
+      .where('updatedAt', '<', uploads.updatedBefore)
+      .where('originalPath', 'not like', '%/.%')
+      .where((eb) =>
+        eb.or(
+          uploads.importPaths.map((importPath) =>
+            eb(eb.fn<boolean>('starts_with', ['originalPath', eb.val(`${importPath}/`)]), '=', true),
+          ),
+        ),
+      );
+
+    return this.db
+      .selectFrom(
+        this.db
+          .selectFrom(libraryAssets.as('library_asset'))
+          .selectAll()
+          .unionAll(this.db.selectFrom(uploadedAssets.as('uploaded_asset')).selectAll())
+          .as('scan'),
+      )
+      .selectAll()
       .orderBy('originalPath')
       .limit(JOBS_LIBRARY_PAGINATION_SIZE)
       .execute();
   }
 
-  async *streamLibraryScan(libraryId: string) {
+  @GenerateSql({ params: [DummyValue.UUID, [DummyValue.STRING]] })
+  async getUploadPaths(ownerId: string, paths: string[]): Promise<string[]> {
+    const assets = await this.db
+      .selectFrom('asset')
+      .select('originalPath')
+      .where('libraryId', 'is', null)
+      .where('ownerId', '=', asUuid(ownerId))
+      .where('originalPath', '=', sql<string>`any(${paths}::text[])`)
+      .execute();
+    return assets.map(({ originalPath }) => originalPath);
+  }
+
+  async *streamLibraryScan(libraryId: string, uploads?: LibraryScanUploads) {
     let after = '';
     while (true) {
-      const page = await this.getLibraryScanPage(libraryId, after);
+      const page = await this.getLibraryScanPage(libraryId, after, uploads);
       const last = page.at(-1);
       if (!last) {
         return;

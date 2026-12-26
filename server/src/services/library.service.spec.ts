@@ -12,6 +12,7 @@ import type { ILibraryFileJob } from 'src/types.js';
 import { AssetFactory } from 'test/factories/asset.factory.js';
 import { authStub } from 'test/fixtures/auth.stub.js';
 import { systemConfigStub } from 'test/fixtures/system-config.stub.js';
+import { mockEnvData } from 'test/repositories/config.repository.mock.js';
 import { makeMockWatcher } from 'test/repositories/storage.repository.mock.js';
 import { mockAdmins } from 'test/repositories/user.repository.mock.js';
 import { factory } from 'test/small.factory.js';
@@ -240,6 +241,27 @@ describe(LibraryService.name, () => {
       await expect(sut.handleSyncFiles(mockLibraryJob)).resolves.toBe(JobStatus.Failed);
 
       expect(mocks.asset.createAll.mock.calls).toEqual([]);
+    });
+
+    it('should not import uploads that are stored in the upload library', async () => {
+      const library = factory.library({ importPaths: ['/photo'] });
+      mocks.config.getEnv.mockReturnValue(
+        mockEnvData({ storage: { ignoreMountCheckErrors: false, uploadLibraryId: library.id } }),
+      );
+      mocks.library.get.mockResolvedValue(library);
+      mocks.move.getPendingPaths.mockResolvedValue(['/photo/moving.jpg']);
+      mocks.asset.getUploadPaths.mockResolvedValue(['/photo/uploaded.jpg']);
+      mocks.storage.stat.mockResolvedValue({ mtime: new Date() } as Stats);
+      mocks.asset.createAll.mockResolvedValue([]);
+
+      await sut.handleSyncFiles({
+        libraryId: library.id,
+        paths: ['/photo/moving.jpg', '/photo/uploaded.jpg', '/photo/camera.jpg'],
+      });
+
+      expect(mocks.asset.createAll).toHaveBeenCalledWith([
+        expect.objectContaining({ originalPath: expect.stringContaining('camera.jpg') }),
+      ]);
     });
   });
 

@@ -213,6 +213,7 @@ export interface IAssetDeleteJob extends IEntityJob {
 export interface ILibraryFileJob {
   libraryId: string;
   paths: string[];
+  isChanged?: boolean;
 }
 
 export interface IDeleteFilesJob extends IBaseJob {
@@ -482,6 +483,7 @@ export type SyncAck = {
 export type StorageAsset = {
   id: string;
   ownerId: string;
+  libraryId: string | null;
   livePhotoVideoId: string | null;
   type: AssetType;
   isExternal: boolean;

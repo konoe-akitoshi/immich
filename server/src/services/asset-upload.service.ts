@@ -121,7 +121,12 @@ export class AssetUploadService extends BaseService {
 
     // a shared link upload should prove it has the file before a duplicate is added to the link
     if (!auth.sharedLink) {
-      const duplicateId = await this.assetRepository.getUploadAssetIdByChecksum(auth.user.id, checksum);
+      const uploadLibrary = await this.getUploadLibrary(auth.user.id);
+      const duplicateId = await this.assetRepository.getUploadAssetIdByChecksum(
+        auth.user.id,
+        checksum,
+        uploadLibrary?.id,
+      );
       if (duplicateId) {
         if (isResumable) {
           setComplete(res, true);
@@ -351,7 +356,13 @@ export class AssetUploadService extends BaseService {
     this.logger.log(`Completing upload for asset ${id}`);
     const { sharedLink } = auth;
     const type = mimeTypes.assetType(path);
-    const { duplicateId, motionId, albumUserIds } = await this.assetUploadRepository.complete(id, type, sharedLink);
+    const uploadLibrary = await this.getUploadLibrary(auth.user.id);
+    const { duplicateId, motionId, albumUserIds } = await this.assetUploadRepository.complete(
+      id,
+      type,
+      sharedLink,
+      uploadLibrary?.id,
+    );
     if (duplicateId) {
       await this.onCancel(id, path);
       if (sharedLink) {

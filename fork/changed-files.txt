@@ -1,6 +1,12 @@
 dtos/env.dto.js
+repositories/asset-job.repository.js
+repositories/asset-upload.repository.js
 repositories/asset.repository.js
 repositories/config.repository.js
 repositories/move.repository.js
+services/asset-media.service.js
+services/asset-upload.service.js
+services/base.service.js
 services/library.service.js
 services/storage-template.service.js
+utils/database.js

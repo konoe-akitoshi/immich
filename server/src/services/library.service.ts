@@ -33,10 +33,13 @@ import type { WalkedFiles } from 'src/repositories/storage.repository.js';
 import { Resource } from 'src/resource-paths.js';
 import { AssetTable } from 'src/schema/tables/asset.table.js';
 import { BaseService } from 'src/services/base.service.js';
-import type { JobOf } from 'src/types.js';
+import type { ILibraryFileJob, JobOf } from 'src/types.js';
 import { mimeTypes } from 'src/utils/mime-types.js';
 import { batched, findOrFail, handlePromiseError } from 'src/utils/misc.js';
 import { compareUtf8, requireAscending } from 'src/utils/ordered.js';
+
+const UPLOAD_LIBRARY_JOB_SIZE = 1000;
+const UPLOAD_LIBRARY_BATCH_SIZE = 50;
 
 const NO_FILES: WalkedFiles = { files: [], modified: [] };
 
@@ -366,11 +369,13 @@ export class LibraryService extends BaseService {
       return JobStatus.Failed;
     }
 
-    const paths = this.isUploadLibrary(library.id) ? await this.withoutUploads(library.ownerId, job.paths) : job.paths;
+    if (this.isUploadLibrary(library.id)) {
+      return this.syncUploadLibraryFiles(library.ownerId, job);
+    }
 
     const assetImports: Insertable<AssetTable>[] = [];
     await Promise.all(
-      paths.map(async (path) => {
+      job.paths.map(async (path) => {
         try {
           const asset = await this.processEntity(path, library.ownerId, job.libraryId);
           assetImports.push(asset);
@@ -397,11 +402,81 @@ export class LibraryService extends BaseService {
     return this.configRepository.getEnv().storage.uploadLibraryId === libraryId;
   }
 
-  private async withoutUploads(ownerId: string, paths: string[]) {
-    const pending = await this.moveRepository.getPendingPaths(paths);
-    const uploaded = await this.assetRepository.getUploadPaths(ownerId, paths);
-    const known = new Set([...pending, ...uploaded]);
-    return paths.filter((path) => !known.has(path));
+  // files are identified by their content, like uploads; only additional copies of a file are identified by their path
+  private async syncUploadLibraryFiles(ownerId: string, { libraryId, paths, isChanged }: ILibraryFileJob) {
+    for (let i = 0; i < paths.length; i += UPLOAD_LIBRARY_BATCH_SIZE) {
+      const batch = paths.slice(i, i + UPLOAD_LIBRARY_BATCH_SIZE);
+      // pending moves have to be read first, a move that finished in between is then found by its path
+      const moving = new Set(await this.moveRepository.getPendingPaths(batch));
+      const files = await this.assetRepository.getLibraryFilesByPath(libraryId, batch);
+      const known = new Map(files.map((file) => [file.originalPath, file]));
+
+      const importedIds: string[] = [];
+      for (const path of batch) {
+        const file = known.get(path);
+        if (moving.has(path) || (file && !isChanged && file.checksumAlgorithm === ChecksumAlgorithm.sha1File)) {
+          continue;
+        }
+
+        try {
+          const id = await this.syncUploadLibraryFile(ownerId, libraryId, path, file?.id);
+          if (id) {
+            importedIds.push(id);
+          }
+        } catch (error: any) {
+          this.logger.error(`Error processing ${path} for library ${libraryId}: ${error}`, error?.stack);
+        }
+      }
+
+      await this.queuePostSyncJobs(importedIds);
+    }
+
+    return JobStatus.Success;
+  }
+
+  /** returns the id of the asset when its metadata has to be read */
+  private async syncUploadLibraryFile(ownerId: string, libraryId: string, path: string, assetId?: string) {
+    const checksum = await this.cryptoRepository.hashFile(path);
+    const match = await this.assetRepository.getLibraryFileByChecksum(libraryId, checksum);
+    const isCopy = !!match && match.id !== assetId;
+
+    if (!assetId && isCopy && match.status !== AssetStatus.Deleted) {
+      const isMoved = !(await this.storageRepository.checkFileExists(match.originalPath));
+      if (isMoved) {
+        this.logger.log(`Asset ${match.id} was moved from ${match.originalPath} to ${path}`);
+        await this.assetRepository.update({
+          id: match.id,
+          originalPath: path,
+          originalFileName: parse(path).base,
+          isExternal: true,
+        });
+        await this.assetRepository.setOnline([match.id]);
+        return match.id;
+      }
+    }
+
+    const identity = isCopy
+      ? { checksum: this.cryptoRepository.hashSha1(`copy:${path}`), checksumAlgorithm: ChecksumAlgorithm.sha1Path }
+      : { checksum, checksumAlgorithm: ChecksumAlgorithm.sha1File };
+
+    if (assetId) {
+      await this.assetRepository.update({ id: assetId, ...identity });
+      return;
+    }
+
+    const asset = await this.processEntity(path, ownerId, libraryId);
+    const [id] = await this.assetRepository.createAll([{ ...asset, ...identity }]);
+    if (id) {
+      await this.eventRepository.emit('AssetCreate', { asset: { id, ownerId } });
+    }
+    return id;
+  }
+
+  private async getUnidentifiedPaths(libraryId: string) {
+    const files = await this.assetRepository.getLibraryFilesByPathChecksum(libraryId);
+    return files
+      .filter(({ originalPath, checksum }) => this.cryptoRepository.hashSha1(`path:${originalPath}`).equals(checksum))
+      .map(({ originalPath }) => originalPath);
   }
 
   private async hasUnavailableImportPath(importPaths: string[], validImportPaths: string[]) {
@@ -527,6 +602,15 @@ export class LibraryService extends BaseService {
     return JobStatus.Success;
   }
 
+  private async queueUploadLibraryFiles(libraryId: string, paths: string[], isChanged?: boolean) {
+    for (let i = 0; i < paths.length; i += UPLOAD_LIBRARY_JOB_SIZE) {
+      await this.jobRepository.queue({
+        name: JobName.LibrarySyncFiles,
+        data: { libraryId, paths: paths.slice(i, i + UPLOAD_LIBRARY_JOB_SIZE), isChanged },
+      });
+    }
+  }
+
   private async processEntity(filePath: string, ownerId: string, libraryId: string) {
     const assetPath = path.normalize(filePath);
     const stat = await this.storageRepository.stat(assetPath);
@@ -624,18 +708,14 @@ export class LibraryService extends BaseService {
       return JobStatus.Failed;
     }
 
+    const imports: string[] = [];
     const startedAt = new Date();
     const files = this.storageRepository.walkOrdered({
       pathsToCrawl: validImportPaths,
       includeHidden: false,
       exclusionPatterns: library.exclusionPatterns,
     });
-    const assets = this.assetRepository.streamLibraryScan(
-      library.id,
-      isUploadLibrary
-        ? { ownerId: library.ownerId, importPaths: validImportPaths, updatedBefore: startedAt }
-        : undefined,
-    );
+    const assets = this.assetRepository.streamLibraryScan(library.id);
 
     this.logger.log(`Starting scan of ${validImportPaths.length} import path(s) for library ${library.id}`);
 
@@ -650,6 +730,11 @@ export class LibraryService extends BaseService {
       counts[change] += items.length;
       switch (change) {
         case LibraryChange.Import: {
+          if (isUploadLibrary) {
+            // wait until missing files are marked offline, otherwise a moved file could be marked offline afterwards
+            imports.push(...items);
+            break;
+          }
           await this.jobRepository.queue({
             name: JobName.LibrarySyncFiles,
             data: { libraryId: library.id, paths: items },
@@ -666,9 +751,17 @@ export class LibraryService extends BaseService {
         }
         case LibraryChange.Refresh: {
           await this.queuePostSyncJobs(items);
+          if (isUploadLibrary) {
+            await this.queueUploadLibraryFiles(library.id, await this.assetRepository.getOriginalPaths(items), true);
+          }
           break;
         }
       }
+    }
+
+    if (isUploadLibrary) {
+      await this.queueUploadLibraryFiles(library.id, imports);
+      await this.queueUploadLibraryFiles(library.id, await this.getUnidentifiedPaths(library.id));
     }
 
     this.logger.log(

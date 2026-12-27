@@ -424,6 +424,17 @@ export class BaseService {
     return mapLoginResponse(user, token);
   }
 
+  /** the external library that stores the uploads of this user, if any */
+  protected async getUploadLibrary(ownerId: string) {
+    const { uploadLibraryId } = this.configRepository.getEnv().storage;
+    if (!uploadLibraryId) {
+      return;
+    }
+
+    const library = await this.libraryRepository.get(uploadLibraryId);
+    return library && library.ownerId === ownerId && library.importPaths.length > 0 ? library : undefined;
+  }
+
   protected async addToSharedLink(sharedLink: AuthSharedLink, assetId: string) {
     if (!sharedLink.albumId) {
       await this.sharedLinkRepository.addAssets(sharedLink.id, [assetId]);

@@ -369,6 +369,7 @@ export class AssetJobRepository {
       .select([
         'asset.id',
         'asset.ownerId',
+        'asset.libraryId',
         'asset.type',
         'asset.checksum',
         'asset.originalPath',

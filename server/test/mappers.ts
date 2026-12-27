@@ -20,6 +20,7 @@ export const getForStorageTemplate = (asset: ReturnType<AssetFactory['build']>) 
   return {
     id: asset.id,
     ownerId: asset.ownerId,
+    libraryId: asset.libraryId,
     livePhotoVideoId: asset.livePhotoVideoId,
     type: asset.type,
     isExternal: asset.isExternal,

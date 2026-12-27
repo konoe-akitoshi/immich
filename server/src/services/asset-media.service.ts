@@ -55,7 +55,12 @@ export class AssetMediaService extends BaseService {
 
     await this.requireAccess({ auth, permission: Permission.AssetUpload, ids: [auth.user.id] });
 
-    const assetId = await this.assetRepository.getUploadAssetIdByChecksum(auth.user.id, fromChecksum(checksum));
+    const uploadLibrary = await this.getUploadLibrary(auth.user.id);
+    const assetId = await this.assetRepository.getUploadAssetIdByChecksum(
+      auth.user.id,
+      fromChecksum(checksum),
+      uploadLibrary?.id,
+    );
     if (!assetId) {
       return;
     }
@@ -136,6 +141,7 @@ export class AssetMediaService extends BaseService {
     sidecarFile?: UploadFile,
   ): Promise<AssetMediaResponseDto> {
     let asset: Asset | undefined;
+    let uploadLibraryId: string | undefined;
     try {
       await this.requireAccess({
         auth,
@@ -154,9 +160,11 @@ export class AssetMediaService extends BaseService {
         );
       }
 
+      const uploadLibrary = await this.getUploadLibrary(auth.user.id);
+      uploadLibraryId = uploadLibrary?.id;
       asset = await this.assetRepository.create({
         ownerId: auth.user.id,
-        libraryId: null,
+        libraryId: uploadLibraryId ?? null,
 
         checksum: file.checksum,
         checksumAlgorithm: ChecksumAlgorithm.sha1File,
@@ -210,7 +218,11 @@ export class AssetMediaService extends BaseService {
 
       // handle duplicates with a success response
       if (isAssetChecksumConstraint(error)) {
-        const duplicateId = await this.assetRepository.getUploadAssetIdByChecksum(auth.user.id, file.checksum);
+        const duplicateId = await this.assetRepository.getUploadAssetIdByChecksum(
+          auth.user.id,
+          file.checksum,
+          uploadLibraryId,
+        );
         if (!duplicateId) {
           this.logger.error(`Error locating duplicate for checksum constraint`);
           throw new InternalServerErrorException();

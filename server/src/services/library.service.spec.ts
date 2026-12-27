@@ -3,7 +3,7 @@ import { Stats } from 'node:fs';
 import { vitest } from 'vitest';
 import { SystemConfig, defaults } from 'src/dtos/config.dto.js';
 import { mapLibrary } from 'src/dtos/library.dto.js';
-import { AssetStatus, CronJob, ImmichWorker, JobName, JobStatus, LibraryChange } from 'src/enum.js';
+import { AssetStatus, ChecksumAlgorithm, CronJob, ImmichWorker, JobName, JobStatus, LibraryChange } from 'src/enum.js';
 import type { LibraryScanAsset } from 'src/repositories/asset.repository.js';
 import type { WalkedFiles } from 'src/repositories/storage.repository.js';
 import { Resource } from 'src/resource-paths.js';
@@ -243,25 +243,66 @@ describe(LibraryService.name, () => {
       expect(mocks.asset.createAll.mock.calls).toEqual([]);
     });
 
-    it('should not import uploads that are stored in the upload library', async () => {
+    describe('upload library', () => {
       const library = factory.library({ importPaths: ['/photo'] });
-      mocks.config.getEnv.mockReturnValue(
-        mockEnvData({ storage: { ignoreMountCheckErrors: false, uploadLibraryId: library.id } }),
-      );
-      mocks.library.get.mockResolvedValue(library);
-      mocks.move.getPendingPaths.mockResolvedValue(['/photo/moving.jpg']);
-      mocks.asset.getUploadPaths.mockResolvedValue(['/photo/uploaded.jpg']);
-      mocks.storage.stat.mockResolvedValue({ mtime: new Date() } as Stats);
-      mocks.asset.createAll.mockResolvedValue([]);
+      const checksum = Buffer.from('content');
+      const file = {
+        id: 'asset-1',
+        originalPath: '/photo/old.jpg',
+        checksum,
+        checksumAlgorithm: ChecksumAlgorithm.sha1File,
+        isExternal: true,
+        status: AssetStatus.Active,
+      };
 
-      await sut.handleSyncFiles({
-        libraryId: library.id,
-        paths: ['/photo/moving.jpg', '/photo/uploaded.jpg', '/photo/camera.jpg'],
+      beforeEach(() => {
+        mocks.config.getEnv.mockReturnValue(
+          mockEnvData({ storage: { ignoreMountCheckErrors: false, uploadLibraryId: library.id } }),
+        );
+        mocks.library.get.mockResolvedValue(library);
+        mocks.move.getPendingPaths.mockResolvedValue([]);
+        mocks.asset.getLibraryFilesByPath.mockResolvedValue([]);
+        mocks.storage.stat.mockResolvedValue({ mtime: new Date() } as Stats);
+        mocks.crypto.hashFile.mockResolvedValue(checksum);
+        mocks.asset.createAll.mockResolvedValue(['new-asset']);
       });
 
-      expect(mocks.asset.createAll).toHaveBeenCalledWith([
-        expect.objectContaining({ originalPath: expect.stringContaining('camera.jpg') }),
-      ]);
+      it('should identify files by content and skip known files and files being moved', async () => {
+        mocks.move.getPendingPaths.mockResolvedValue(['/photo/moving.jpg']);
+        mocks.asset.getLibraryFilesByPath.mockResolvedValue([file]);
+
+        await sut.handleSyncFiles({
+          libraryId: library.id,
+          paths: ['/photo/moving.jpg', '/photo/old.jpg', '/photo/camera.jpg'],
+        });
+
+        expect(mocks.asset.createAll).toHaveBeenCalledExactlyOnceWith([
+          expect.objectContaining({ checksum, checksumAlgorithm: ChecksumAlgorithm.sha1File }),
+        ]);
+      });
+
+      it('should keep the asset of a file that was moved', async () => {
+        mocks.asset.getLibraryFileByChecksum.mockResolvedValue(file);
+        mocks.storage.checkFileExists.mockResolvedValue(false);
+
+        await sut.handleSyncFiles({ libraryId: library.id, paths: ['/photo/new.jpg'] });
+
+        expect(mocks.asset.update).toHaveBeenCalledWith(
+          expect.objectContaining({ id: file.id, originalPath: '/photo/new.jpg' }),
+        );
+        expect(mocks.asset.createAll).not.toHaveBeenCalled();
+      });
+
+      it('should import additional copies of a file', async () => {
+        mocks.asset.getLibraryFileByChecksum.mockResolvedValue(file);
+        mocks.storage.checkFileExists.mockResolvedValue(true);
+
+        await sut.handleSyncFiles({ libraryId: library.id, paths: ['/photo/copy.jpg'] });
+
+        expect(mocks.asset.createAll).toHaveBeenCalledWith([
+          expect.objectContaining({ checksumAlgorithm: ChecksumAlgorithm.sha1Path }),
+        ]);
+      });
     });
   });
 

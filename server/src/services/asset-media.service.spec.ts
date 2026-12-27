@@ -193,7 +193,7 @@ describe(AssetMediaService.name, () => {
 
     it('should handle a non-existent asset', async () => {
       await expect(sut.getUploadAssetIdByChecksum(authStub.admin, file1.toString('hex'))).resolves.toBeUndefined();
-      expect(mocks.asset.getUploadAssetIdByChecksum).toHaveBeenCalledWith(authStub.admin.user.id, file1);
+      expect(mocks.asset.getUploadAssetIdByChecksum).toHaveBeenCalledWith(authStub.admin.user.id, file1, undefined);
     });
 
     it('should find an existing asset', async () => {
@@ -202,7 +202,7 @@ describe(AssetMediaService.name, () => {
         id: 'asset-id',
         status: AssetMediaStatus.DUPLICATE,
       });
-      expect(mocks.asset.getUploadAssetIdByChecksum).toHaveBeenCalledWith(authStub.admin.user.id, file1);
+      expect(mocks.asset.getUploadAssetIdByChecksum).toHaveBeenCalledWith(authStub.admin.user.id, file1, undefined);
     });
 
     it('should find an existing asset by base64', async () => {
@@ -211,7 +211,7 @@ describe(AssetMediaService.name, () => {
         id: 'asset-id',
         status: AssetMediaStatus.DUPLICATE,
       });
-      expect(mocks.asset.getUploadAssetIdByChecksum).toHaveBeenCalledWith(authStub.admin.user.id, file1);
+      expect(mocks.asset.getUploadAssetIdByChecksum).toHaveBeenCalledWith(authStub.admin.user.id, file1, undefined);
     });
   });
 

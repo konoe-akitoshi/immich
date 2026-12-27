@@ -25,6 +25,7 @@ import {
   AssetType,
   AssetVisibility,
   CalendarHeatmapType,
+  ChecksumAlgorithm,
 } from 'src/enum.js';
 import { DB } from 'src/schema/index.js';
 import { AssetAudioTable, AssetKeyframeTable, AssetVideoTable } from 'src/schema/tables/asset-av.table.js';
@@ -173,8 +174,6 @@ const withBoundingBox = <T>(qb: SelectQueryBuilder<DB, 'asset' | 'asset_exif', T
     eb.or([eb('asset_exif.longitude', '>=', west), eb('asset_exif.longitude', '<=', east)]),
   );
 };
-
-export type LibraryScanUploads = { ownerId: string; importPaths: string[]; updatedBefore: Date };
 
 export type LibraryScanAsset = Awaited<ReturnType<AssetRepository['getLibraryScanPage']>>[number];
 
@@ -711,13 +710,22 @@ export class AssetRepository {
   }
 
   @GenerateSql({ params: [DummyValue.UUID, DummyValue.BUFFER] })
-  async getUploadAssetIdByChecksum(ownerId: string, checksum: Buffer): Promise<string | undefined> {
+  async getUploadAssetIdByChecksum(
+    ownerId: string,
+    checksum: Buffer,
+    uploadLibraryId?: string,
+  ): Promise<string | undefined> {
     const asset = await this.db
       .selectFrom('asset')
       .select('id')
       .where('ownerId', '=', asUuid(ownerId))
       .where('checksum', '=', checksum)
-      .where('libraryId', 'is', null)
+      .where((eb) =>
+        eb.or([
+          eb('libraryId', 'is', null),
+          ...(uploadLibraryId ? [eb('libraryId', '=', asUuid(uploadLibraryId))] : []),
+        ]),
+      )
       .limit(1)
       .executeTakeFirst();
 
@@ -1122,61 +1130,22 @@ export class AssetRepository {
   }
 
   @GenerateSql({ params: [DummyValue.UUID, DummyValue.STRING] })
-  getLibraryScanPage(libraryId: string, after: string, uploads?: LibraryScanUploads) {
-    const page = this.db
+  getLibraryScanPage(libraryId: string, after: string) {
+    return this.db
       .selectFrom('asset')
       .select(['id', 'originalPath', 'isOffline', 'status', 'fileModifiedAt'])
+      .where('libraryId', '=', libraryId)
+      .where('isExternal', '=', true)
       .where('originalPath', '>', after)
-      .orderBy('originalPath')
-      .limit(JOBS_LIBRARY_PAGINATION_SIZE);
-    const libraryAssets = page.where('libraryId', '=', libraryId).where('isExternal', '=', true);
-    if (!uploads || uploads.importPaths.length === 0) {
-      return libraryAssets.execute();
-    }
-
-    const uploadedAssets = page
-      .where('libraryId', 'is', null)
-      .where('ownerId', '=', asUuid(uploads.ownerId))
-      .where('updatedAt', '<', uploads.updatedBefore)
-      .where('originalPath', 'not like', '%/.%')
-      .where((eb) =>
-        eb.or(
-          uploads.importPaths.map((importPath) =>
-            eb(eb.fn<boolean>('starts_with', ['originalPath', eb.val(`${importPath}/`)]), '=', true),
-          ),
-        ),
-      );
-
-    return this.db
-      .selectFrom(
-        this.db
-          .selectFrom(libraryAssets.as('library_asset'))
-          .selectAll()
-          .unionAll(this.db.selectFrom(uploadedAssets.as('uploaded_asset')).selectAll())
-          .as('scan'),
-      )
-      .selectAll()
       .orderBy('originalPath')
       .limit(JOBS_LIBRARY_PAGINATION_SIZE)
       .execute();
   }
 
-  @GenerateSql({ params: [DummyValue.UUID, [DummyValue.STRING]] })
-  async getUploadPaths(ownerId: string, paths: string[]): Promise<string[]> {
-    const assets = await this.db
-      .selectFrom('asset')
-      .select('originalPath')
-      .where('libraryId', 'is', null)
-      .where('ownerId', '=', asUuid(ownerId))
-      .where('originalPath', '=', sql<string>`any(${paths}::text[])`)
-      .execute();
-    return assets.map(({ originalPath }) => originalPath);
-  }
-
-  async *streamLibraryScan(libraryId: string, uploads?: LibraryScanUploads) {
+  async *streamLibraryScan(libraryId: string) {
     let after = '';
     while (true) {
-      const page = await this.getLibraryScanPage(libraryId, after, uploads);
+      const page = await this.getLibraryScanPage(libraryId, after);
       const last = page.at(-1);
       if (!last) {
         return;
@@ -1185,6 +1154,54 @@ export class AssetRepository {
       yield page;
       after = last.originalPath;
     }
+  }
+
+  private selectLibraryFiles(libraryId: string) {
+    return this.db
+      .selectFrom('asset')
+      .select(['id', 'originalPath', 'checksum', 'checksumAlgorithm', 'isExternal', 'status'])
+      .where('libraryId', '=', asUuid(libraryId));
+  }
+
+  @GenerateSql({ params: [DummyValue.UUID, [DummyValue.STRING]] })
+  getLibraryFilesByPath(libraryId: string, paths: string[]) {
+    return this.selectLibraryFiles(libraryId)
+      .where('originalPath', '=', sql<string>`any(${paths}::text[])`)
+      .execute();
+  }
+
+  @GenerateSql({ params: [DummyValue.UUID, DummyValue.BUFFER] })
+  getLibraryFileByChecksum(libraryId: string, checksum: Buffer) {
+    return this.selectLibraryFiles(libraryId).where('checksum', '=', checksum).limit(1).executeTakeFirst();
+  }
+
+  /** library files that are still identified by their path instead of their content */
+  @GenerateSql({ params: [DummyValue.UUID] })
+  getLibraryFilesByPathChecksum(libraryId: string) {
+    return this.selectLibraryFiles(libraryId)
+      .where('isExternal', '=', true)
+      .where('isOffline', '=', false)
+      .where('checksumAlgorithm', '=', sql.lit(ChecksumAlgorithm.sha1Path))
+      .execute();
+  }
+
+  @GenerateSql({ params: [[DummyValue.UUID]] })
+  async getOriginalPaths(ids: string[]): Promise<string[]> {
+    const assets = await this.db.selectFrom('asset').select('originalPath').where('id', '=', anyUuid(ids)).execute();
+    return assets.map(({ originalPath }) => originalPath);
+  }
+
+  /** an upload becomes a regular library file once it is stored in the library folder */
+  @GenerateSql({ params: [DummyValue.UUID, DummyValue.STRING] })
+  setStoredInLibrary(id: string, originalPath: string): Promise<unknown> {
+    return this.db
+      .updateTable('asset')
+      .set({ isExternal: true })
+      .where('id', '=', asUuid(id))
+      .where('libraryId', 'is not', null)
+      .where('originalPath', '=', originalPath)
+      .where('isExternal', '=', false)
+      .execute();
   }
 
   @GenerateSql({ params: [[DummyValue.UUID], DummyValue.DATE] })

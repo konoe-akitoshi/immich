@@ -280,24 +280,31 @@ export class StorageTemplateService extends BaseService {
             newPath: `${newPath}.xmp`,
           });
         }
+
+        const library = await this.getAssetUploadLibrary(asset);
+        if (library && newPath.startsWith(`${library.importPath}/`)) {
+          await this.assetRepository.setStoredInLibrary(id, newPath);
+        }
       } catch (error: any) {
         this.logger.error(`Problem applying storage template`, error?.stack, { id, oldPath, newPath });
       }
     });
   }
 
-  private async getUploadLibraryPath(ownerId: string) {
-    const { uploadLibraryId } = this.configRepository.getEnv().storage;
-    if (!uploadLibraryId) {
+  private async getAssetUploadLibrary(asset: StorageAsset) {
+    const library = await this.getUploadLibrary(asset.ownerId);
+    if (library && asset.libraryId === library.id) {
+      return { importPath: path.resolve(library.importPaths[0]) };
+    }
+  }
+
+  private async getUploadLibraryPath(asset: StorageAsset) {
+    const library = await this.getAssetUploadLibrary(asset);
+    if (!library) {
       return;
     }
 
-    const library = await this.libraryRepository.get(uploadLibraryId);
-    if (!library || library.ownerId !== ownerId || library.importPaths.length === 0) {
-      return;
-    }
-
-    const importPath = path.normalize(library.importPaths[0]);
+    const { importPath } = library;
     const entries = await this.storageRepository.readdir(importPath);
     if (entries.length === 0) {
       throw new Error(`Upload library path ${importPath} is empty`);
@@ -321,8 +328,7 @@ export class StorageTemplateService extends BaseService {
       const sanitized = sanitize(path.basename(filenameWithoutExtension, `.${extension}`));
       extension = extension?.toLowerCase();
       const rootPath =
-        (await this.getUploadLibraryPath(asset.ownerId)) ??
-        StorageCore.getLibraryFolder({ id: asset.ownerId, storageLabel });
+        (await this.getUploadLibraryPath(asset)) ?? StorageCore.getLibraryFolder({ id: asset.ownerId, storageLabel });
 
       switch (extension) {
         case 'jpeg':

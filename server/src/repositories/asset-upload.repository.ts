@@ -64,7 +64,12 @@ export class AssetUploadRepository {
   @GenerateSql({
     params: [DummyValue.UUID, AssetType.Image, { albumId: DummyValue.UUID, id: DummyValue.UUID }],
   })
-  complete(id: string, type: AssetType, sharedLink?: { albumId?: string | null; id: string }) {
+  complete(
+    id: string,
+    type: AssetType,
+    sharedLink?: { albumId?: string | null; id: string },
+    uploadLibraryId: string | null = null,
+  ) {
     let query = this.db
       .with('pending', (qb) =>
         qb
@@ -73,7 +78,12 @@ export class AssetUploadRepository {
             join
               .onRef('asset.ownerId', '=', 'asset_upload.ownerId')
               .onRef('asset.checksum', '=', 'asset_upload.checksum')
-              .on('asset.libraryId', 'is', null),
+              .on((eb) =>
+                eb.or([
+                  eb('asset.libraryId', 'is', null),
+                  ...(uploadLibraryId ? [eb('asset.libraryId', '=', uploadLibraryId)] : []),
+                ]),
+              ),
           )
           .select('asset.id as duplicateId')
           .where('asset_upload.id', '=', id),
@@ -92,6 +102,7 @@ export class AssetUploadRepository {
           .columns([
             'id',
             'ownerId',
+            'libraryId',
             'checksum',
             'checksumAlgorithm',
             'originalPath',
@@ -110,6 +121,7 @@ export class AssetUploadRepository {
               .select((eb) => [
                 'upload.id',
                 'upload.ownerId',
+                sql<string | null>`${uploadLibraryId}::uuid`.as('libraryId'),
                 'upload.checksum',
                 sql.lit(ChecksumAlgorithm.sha1File).as('checksumAlgorithm'),
                 'upload.path',

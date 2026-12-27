@@ -52,6 +52,7 @@ export const EnvSchema = z
     IMMICH_LOG_FORMAT: LogFormatSchema.optional(),
     IMMICH_MEDIA_LOCATION: absolutePath,
     IMMICH_UPLOAD_LIBRARY_ID: z.uuid().optional(),
+    IMMICH_UPLOAD_LIBRARY_TRASH: absolutePath,
     IMMICH_MICROSERVICES_METRICS_PORT: z.coerce.number().int().optional(),
     IMMICH_ALLOW_EXTERNAL_PLUGINS: stringBool.optional(),
     IMMICH_PLUGINS_INSTALL_FOLDER: absolutePath,

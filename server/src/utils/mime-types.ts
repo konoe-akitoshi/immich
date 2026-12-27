@@ -142,6 +142,7 @@ const toExtension = (mimeType: string) => {
 };
 
 export const mimeTypes = {
+  rawExtensions: Object.keys(raw),
   image,
   profile,
   sidecar,

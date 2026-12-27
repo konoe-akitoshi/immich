@@ -25,7 +25,7 @@ COPY fork/changed-files.txt ./fork/
 WORKDIR /usr/src/app/server
 RUN pnpm exec tsc --noEmit
 RUN pnpm exec prettier --check $(sed 's#^#src/#; s#\.js\r*$#.ts#' ../fork/changed-files.txt) && pnpm exec eslint $(sed 's#^#src/#; s#\.js\r*$#.ts#' ../fork/changed-files.txt) --max-warnings 0
-RUN pnpm exec vitest --config test/vitest.config.mjs --run src/services/library.service.spec.ts src/services/storage-template.service.spec.ts src/services/asset-media.service.spec.ts src/services/asset-upload.service.spec.ts src/services/metadata.service.spec.ts src/repositories/config.repository.spec.ts
+RUN pnpm exec vitest --config test/vitest.config.mjs --run src/services/library.service.spec.ts src/services/asset.service.spec.ts src/services/trash.service.spec.ts src/services/duplicate.service.spec.ts src/services/storage-template.service.spec.ts src/services/asset-media.service.spec.ts src/services/asset-upload.service.spec.ts src/services/metadata.service.spec.ts src/repositories/config.repository.spec.ts
 
 # Fails the build when anything other than the files changed on this branch differs from the official server.
 FROM official AS verify

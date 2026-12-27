@@ -214,6 +214,7 @@ export interface ILibraryFileJob {
   libraryId: string;
   paths: string[];
   isChanged?: boolean;
+  isTrash?: boolean;
 }
 
 export interface IDeleteFilesJob extends IBaseJob {

@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { isUndefined, omitBy } from 'lodash-es';
 import { DateTime, Duration } from 'luxon';
+import { resolve } from 'node:path';
 import { ASSET_VISIBILITY_DEPENDENT_PATHS } from 'src/constants.js';
 import type { AssetFile } from 'src/database.js';
 import { OnJob } from 'src/decorators.js';
@@ -54,6 +55,8 @@ import { updateLockedColumns } from 'src/utils/database.js';
 import { extractTimeZone } from 'src/utils/date.js';
 import { batched, findOrFail } from 'src/utils/misc.js';
 import { transformOcrBoundingBox } from 'src/utils/transform.js';
+
+type AssetTrashFile = { libraryId: string | null; ownerId: string; originalPath: string };
 
 @Injectable()
 export class AssetService extends BaseService {
@@ -372,6 +375,8 @@ export class AssetService extends BaseService {
       }
     }
 
+    const isInLibraryTrash = deleteOnDisk && (await this.trashLibraryFile(asset));
+
     await this.assetRepository.remove(asset);
     if (!asset.libraryId) {
       await this.userRepository.updateUsage(asset.ownerId, -(asset.exifInfo?.fileSizeInByte || 0));
@@ -401,7 +406,7 @@ export class AssetService extends BaseService {
       assetFiles.encodedVideoFile?.path,
     ];
 
-    if (deleteOnDisk) {
+    if (deleteOnDisk && !isInLibraryTrash) {
       files.push(assetFiles.sidecarFile?.path, asset.originalPath);
     }
 
@@ -410,10 +415,27 @@ export class AssetService extends BaseService {
     return JobStatus.Success;
   }
 
-  async deleteAll(auth: AuthDto, dto: AssetBulkDeleteDto): Promise<void> {
-    const { ids, force } = dto;
+  private async trashLibraryFile({ libraryId, ownerId, originalPath }: AssetTrashFile) {
+    const { uploadLibraryTrash } = this.configRepository.getEnv().storage;
+    const library = libraryId && uploadLibraryTrash ? await this.getUploadLibrary(ownerId) : undefined;
+    if (!library || !uploadLibraryTrash || library.id !== libraryId) {
+      return false;
+    }
 
-    await this.requireAccess({ auth, permission: Permission.AssetDelete, ids });
+    const importPath = resolve(library.importPaths[0]);
+    if (!originalPath.startsWith(`${importPath}/`)) {
+      return false;
+    }
+
+    await this.moveToLibraryTrash(importPath, uploadLibraryTrash, originalPath);
+    return true;
+  }
+
+  async deleteAll(auth: AuthDto, dto: AssetBulkDeleteDto): Promise<void> {
+    const { force } = dto;
+
+    await this.requireAccess({ auth, permission: Permission.AssetDelete, ids: dto.ids });
+    const ids = await this.withLibraryCompanions(auth.user.id, dto.ids);
     await this.assetRepository.updateAll(ids, {
       deletedAt: new Date(),
       status: force ? AssetStatus.Deleted : AssetStatus.Trashed,

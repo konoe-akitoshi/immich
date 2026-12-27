@@ -1191,6 +1191,116 @@ export class AssetRepository {
     return assets.map(({ originalPath }) => originalPath);
   }
 
+  /** RAW files stacked under the given photos, and motion files that are not used by another photo */
+  @GenerateSql({ params: [DummyValue.UUID, [DummyValue.UUID]] })
+  async getLibraryCompanionIds(libraryId: string, ids: string[]): Promise<string[]> {
+    const { rows } = await sql<{ id: string }>`
+      select companion.id from asset
+      inner join stack on stack.id = asset."stackId" and stack."primaryAssetId" = asset.id
+      inner join asset companion on companion."stackId" = stack.id and companion.id <> asset.id
+        and companion."localDateTime" = asset."localDateTime"
+      where asset.id = any(${ids}::uuid[]) and asset."libraryId" = ${libraryId}::uuid
+        and companion."libraryId" = asset."libraryId"
+      union
+      select motion.id from asset
+      inner join asset motion on motion.id = asset."livePhotoVideoId"
+      where asset.id = any(${ids}::uuid[]) and asset."libraryId" = ${libraryId}::uuid and motion."isExternal"
+        and not exists (
+          select from asset other where other."livePhotoVideoId" = motion.id and other.id <> all(${ids}::uuid[])
+        )
+    `.execute(this.db);
+    return rows.map(({ id }) => id);
+  }
+
+  /** files that still have to be moved into the trash of the share, or back from it */
+  @GenerateSql({ params: [DummyValue.UUID] })
+  getLibraryTrashChanges(libraryId: string, id?: string) {
+    return this.selectLibraryFiles(libraryId)
+      .select('isOffline')
+      .where('isExternal', '=', true)
+      .where((eb) =>
+        eb.or([
+          eb.and([eb('status', '=', sql.lit(AssetStatus.Trashed)), eb('isOffline', '=', false)]),
+          eb.and([
+            eb('status', '=', sql.lit(AssetStatus.Active)),
+            eb('deletedAt', 'is', null),
+            eb('isOffline', '=', true),
+          ]),
+        ]),
+      )
+      .$if(!!id, (qb) => qb.where('id', '=', asUuid(id!)))
+      .execute();
+  }
+
+  // Groups of a photo and its RAW file that are not stacked yet, the photo first. They have the same name, or the same
+  // capture time and camera; the latter only when it is clear which files belong together.
+  @GenerateSql({ params: [DummyValue.UUID, [DummyValue.STRING]] })
+  async getUnstackedRawFiles(libraryId: string, rawExtensions: string[]): Promise<string[][]> {
+    const { rows } = await sql<{ ids: string[] }>`
+      with file as (
+        select asset.id, "stackId", "localDateTime" as time, "originalPath" as path,
+          regexp_replace("originalPath", '/[^/]*$', '') as folder,
+          lower(regexp_replace("originalPath", '\\.[^./]*$', '')) as name,
+          coalesce(model, '') as model, coalesce("fileSizeInByte", 0) as size,
+          lower(substring("originalPath" from '\\.[^./]*$')) = any(${rawExtensions}::text[]) as raw
+        from asset inner join asset_exif on asset_exif."assetId" = asset.id
+        where "libraryId" = ${libraryId}::uuid and "isExternal" and not "isOffline" and "deletedAt" is null
+          and type = 'IMAGE' and visibility = 'timeline'
+      ), same_time as (
+        select folder, time, model, min(name) filter (where raw) as raw_name
+        from file where model <> ''
+        group by folder, time, model
+        having count(distinct size) filter (where raw) = 1 and count(*) filter (where not raw) > 0
+          and (count(distinct size) filter (where not raw) = 1 or extract(milliseconds from time)::int % 1000 <> 0)
+          and (count(*) filter (where "stackId" is null) > 0)
+      ), grouped as (
+        select file.id, file.raw, file.size, file.path, file.name = same_time.raw_name as named, file."stackId",
+          concat_ws('|', 'time', folder, time, model) as key
+        from file inner join same_time using (folder, time, model)
+        union all
+        select id, raw, size, path, true, "stackId", 'name|' || name from file
+      )
+      select array_agg(id order by raw, named desc, size desc, path) as ids from grouped
+      group by key
+      having bool_or(raw) and not bool_and(raw) and count(*) filter (where "stackId" is null) > 0
+      order by count(*) desc
+    `.execute(this.db);
+    return rows.map(({ ids }) => ids);
+  }
+
+  /** missing files are shown in the trash like photos that were trashed in Immich */
+  @GenerateSql({ params: [[DummyValue.UUID], DummyValue.DATE] })
+  setLibraryFilesMissing(ids: string[], updatedBefore: Date): Promise<unknown> {
+    return (
+      this.db
+        .updateTable('asset')
+        .set((eb) => ({
+          isOffline: true,
+          deletedAt: eb.fn.coalesce('deletedAt', eb.val(updatedBefore)),
+          status: eb
+            .case()
+            .when('status', '=', sql.lit(AssetStatus.Active))
+            .then(sql.lit(AssetStatus.Trashed))
+            .else(eb.ref('status'))
+            .end(),
+        }))
+        .where('id', '=', anyUuid(ids))
+        // files that were stored or moved while the folder was being read
+        .where('updatedAt', '<', updatedBefore)
+        .execute()
+    );
+  }
+
+  @GenerateSql({ params: [[DummyValue.UUID]] })
+  setLibraryFilesPresent(ids: string[]): Promise<unknown> {
+    return this.db
+      .updateTable('asset')
+      .set({ isOffline: false, deletedAt: null, status: AssetStatus.Active })
+      .where('id', '=', anyUuid(ids))
+      .where('status', '!=', sql.lit(AssetStatus.Deleted))
+      .execute();
+  }
+
   /** an upload becomes a regular library file once it is stored in the library folder */
   @GenerateSql({ params: [DummyValue.UUID, DummyValue.STRING] })
   setStoredInLibrary(id: string, originalPath: string): Promise<unknown> {

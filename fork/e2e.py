@@ -3,8 +3,8 @@ import base64, hashlib, http.client, io, json, os, secrets, subprocess, sys, tim
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PART = next((a for a in sys.argv[1:] if a in ("uploads", "files")), "uploads")  # two independent halves, can run at the same time
-PORT = {"uploads": 22283, "files": 22284}[PART]
+PART = next((a for a in sys.argv[1:] if a in ("uploads", "files", "trash")), "uploads")  # three independent parts, can run at the same time
+PORT = {"uploads": 22283, "files": 22284, "trash": 22285}[PART]
 PROJECT = f"immich-fork-test-{PART}"
 os.environ["TEST_PORT"] = str(PORT)
 API = f"http://127.0.0.1:{PORT}/api"
@@ -63,9 +63,14 @@ def ready():
         except Exception: return None
     if not wait(f, 90): raise RuntimeError("server did not start: " + compose("logs", "--tail", "30", "server"))
 
-def jpg(seed, date="2026:12:27 10:00:00"):
+def tif(date, model):
+    im = Image.effect_noise((200, 150), 50).convert("RGB"); ex = Image.Exif(); ex[272] = model; ex[306] = date; ex.get_ifd(0x8769)[36867] = date
+    b = io.BytesIO(); im.save(b, "TIFF", exif=ex); return b.getvalue()
+
+def jpg(seed, date="2026:12:27 10:00:00", model=None):
     im = Image.effect_noise((320, 240), 40 + seed).convert("RGB"); ex = Image.Exif()
     ex[306] = date; ex.get_ifd(0x8769)[36867] = date
+    if model: ex[272] = model
     b = io.BytesIO(); im.save(b, "JPEG", exif=ex); return b.getvalue()
 
 def upload(data, name, **extra):
@@ -145,6 +150,40 @@ try:
         check("both parts of a live photo are stored together", path_of(il).startswith("/mnt/photo/2026/") and path_of(im).rsplit("/", 1)[0] == path_of(il).rsplit("/", 1)[0], path_of(im))
         check("and stay one item", rows() == "3" and rows(f"""id='{im}' and visibility='hidden'""") == "1", rows())
         call("DELETE", "/assets", {"ids": [il], "force": True}); time.sleep(1); idle(); check("deleting it removes both parts", rows() == "1" and sh("find /mnt/photo -name 'LIVE*' | wc -l") == "0", rows())
+    elif PART == "trash":
+        P, T = "/mnt/photo/2020/2020-01-01/old.jpg", "/mnt/recycle/2020/2020-01-01/old.jpg"; io_ = sql("select id from asset"); h = hashlib.sha1(old).hexdigest()
+        state = lambda i=io_: sql(f"""select status, "isOffline", "deletedAt" is not null from asset where id='{i}'""")
+        trash = lambda *i: (call("DELETE", "/assets", {"ids": list(i), "force": False}), time.sleep(1), idle())
+        restore = lambda *i: (call("POST", "/trash/restore/assets", {"ids": list(i)}), time.sleep(1), idle())
+        m0 = sh(f"stat -c %Y {P}"); trash(io_)
+        check("trashing moves the file to the share's trash", not has(P) and sha(T) == h and state() == "trashed|t|t", state())
+        scan(); check("a scan leaves it there", state() == "trashed|t|t" and rows() == "1", state())
+        restore(io_); check("restoring moves it back unchanged", sha(P) == h and not has(T) and state() == "active|f|f" and sh(f"stat -c %Y {P}") == m0, state())
+        sh(f"mkdir -p $(dirname {T}) && mv {P} {T}"); scan()
+        check("a file deleted over SMB is in the trash of Immich", state() == "trashed|t|t", state())
+        restore(io_); check("and can be restored in Immich", sha(P) == h and state() == "active|f|f", state())
+        put(T, jpg(3)); trash(io_)
+        check("another file in the trash is not overwritten", sha(T.replace("old.jpg", "'Copy #1 of old.jpg'")) == h and sha(T) != h)
+        call("POST", "/trash/restore"); time.sleep(1); idle()
+        check("restoring everything picks the right one", sha(P) == h and sha(T) != h and state() == "active|f|f", state())
+        trash(io_); sh(f"mv {T.replace('old.jpg', chr(39) + 'Copy #1 of old.jpg' + chr(39))} {P}"); scan()
+        check("moving it back over SMB restores it too", state() == "active|f|f", state())
+        trash(io_); sh(f"mv {T.replace('old.jpg', chr(39) + 'Copy #1 of old.jpg' + chr(39))} /tmp/gone.jpg"); restore(io_)
+        check("a file that is gone from both stays in the trash", state() == "trashed|t|t", state()); sh(f"mv /tmp/gone.jpg {P}"); scan()
+
+        D = "/mnt/photo/2024/2024-05-05"
+        put(f"{D}/A1.jpg", jpg(4, "2024:05:05 10:00:00", "CAM")); put(f"{D}/A1.tif", tif("2024:05:05 10:00:00", "CAM"))
+        put(f"{D}/f100.jpg", jpg(5, "2024:05:05 11:00:00", "CAM")); put(f"{D}/f200.tif", tif("2024:05:05 11:00:00", "CAM"))
+        for k in (1, 2): put(f"{D}/b{k}.jpg", jpg(6 + k, "2024:05:05 12:00:00", "CAM")); put(f"{D}/r{k}.tif", tif("2024:05:05 12:00:00", "CAM"))
+        sh(f"E=$(find -L /usr/src/app/server/node_modules /usr/src/app/node_modules -path '*exiftool-vendored.pl/bin/exiftool' 2>/dev/null | head -1); cd {D} && for f in *.tif *.jpg; do perl $E -q -overwrite_original '-DateTimeOriginal<ModifyDate' $f; done")
+        scan(); scan(); sid = lambda n: sql(f"""select a.id from asset a where a."originalPath"='{D}/{n}'""")
+        st = sql("""select string_agg(split_part(p."originalPath",'/',6) || '+' || split_part(o."originalPath",'/',6), ',' order by p."originalPath") from stack s join asset p on p.id=s."primaryAssetId" join asset o on o."stackId"=s.id and o.id<>p.id""")
+        check("RAW files are stacked under their photo, unclear ones are not", st == "A1.jpg+A1.tif,f100.jpg+f200.tif", st)
+        s0 = sql("select string_agg(id::text, ',' order by id) from stack"); scan(); check("stacks are made once", s0 == sql("select string_agg(id::text, ',' order by id) from stack"))
+        x = sid("f100.jpg"); trash(x); check("the RAW file is trashed with its photo", sh(f"ls {D} | grep -c '^f'; true") == "0")
+        restore(x); check("and restored with it", sh(f"ls {D} | grep -c '^f'") == "2" and rows('"deletedAt" is not null') == "0")
+        call("DELETE", "/assets", {"ids": [x], "force": True}); time.sleep(1); idle()
+        check("permanent deletion also leaves both in the share's trash", sh(f"ls {D} | grep -c '^f'; true") == "0" and sh(f"ls {D.replace('photo', 'recycle')} | grep -c '^f'") == "2" and rows("""status='deleted'""") == "0")
     else:
         a = jpg(2); ia = upload(a, "IMG_1.jpg")["id"]; idle()
         want = "/mnt/photo/2026/2026-12-27/IMG_1.jpg"
@@ -186,9 +225,9 @@ try:
 
         oldid = sql("""select id from asset where "originalPath" like '%/old.jpg'""")
         call("DELETE", "/assets", {"ids": [ib, oldid], "force": False}); pb = path_of(ib); scan()
-        check("photos in the trash keep their files", has(pb) and has("/mnt/photo/2020/2020-01-01/old.jpg"))
+        check("photos in the trash leave the folder", not has(pb) and has(pb.replace("/mnt/photo", "/mnt/recycle")) and has("/mnt/recycle/2020/2020-01-01/old.jpg") and not has("/mnt/photo/2020/2020-01-01/old.jpg"))
         call("POST", "/trash/empty"); time.sleep(1); idle(); scan()
-        check("emptying the trash removes both files for good", not has(pb) and not has("/mnt/photo/2020/2020-01-01/old.jpg") and rows() == str(n + 38), rows())
+        check("emptying the trash removes them from Immich, the share keeps them for its own purge", not has(pb) and has("/mnt/recycle/2020/2020-01-01/old.jpg") and rows() == str(n + 38), rows())
 
     check("all files are regular library files", rows('"isExternal" and "libraryId" is not null') == rows() and rows("\"checksumAlgorithm\"='sha1-path'") == "0")
     errors = [l for l in compose("logs", "server").splitlines() if ("ERROR" in l or "FATAL" in l) and "is empty" not in l and "unavailable or empty" not in l]

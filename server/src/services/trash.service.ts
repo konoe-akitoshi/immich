@@ -12,12 +12,12 @@ import { batched } from 'src/utils/misc.js';
 @Injectable()
 export class TrashService extends BaseService {
   async restoreAssets(auth: AuthDto, dto: BulkIdsDto): Promise<TrashResponseDto> {
-    const { ids } = dto;
-    if (ids.length === 0) {
+    if (dto.ids.length === 0) {
       return { count: 0 };
     }
 
-    await this.requireAccess({ auth, permission: Permission.AssetDelete, ids });
+    await this.requireAccess({ auth, permission: Permission.AssetDelete, ids: dto.ids });
+    const ids = await this.withLibraryCompanions(auth.user.id, dto.ids);
     const count = await this.trashRepository.restoreAll(ids);
     if (count > 0) {
       this.resourceRepository.send({
@@ -30,7 +30,7 @@ export class TrashService extends BaseService {
 
     this.logger.log(`Restored ${ids.length} asset(s) from trash`);
 
-    return { count: ids.length };
+    return { count: dto.ids.length };
   }
 
   async restore(auth: AuthDto): Promise<TrashResponseDto> {
@@ -40,6 +40,7 @@ export class TrashService extends BaseService {
         userIds: [auth.user.id],
         changed: [Resource.assets(), ...ASSET_VISIBILITY_DEPENDENT_PATHS],
       });
+      await this.eventRepository.emit('AssetRestoreAll', { assetIds: [], userId: auth.user.id });
       this.logger.log(`Restored ${count} asset(s) from trash`);
     }
     return { count };

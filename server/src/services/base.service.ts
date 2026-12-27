@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Insertable } from 'kysely';
+import { basename, dirname, join, relative } from 'node:path';
 import sanitize from 'sanitize-filename';
 import { SALT_ROUNDS } from 'src/constants.js';
 import { StorageCore } from 'src/cores/storage.core.js';
@@ -433,6 +434,64 @@ export class BaseService {
 
     const library = await this.libraryRepository.get(uploadLibraryId);
     return library && library.ownerId === ownerId && library.importPaths.length > 0 ? library : undefined;
+  }
+
+  /** adds the RAW and motion files that belong to the given library files, so they are trashed and restored together */
+  protected async withLibraryCompanions(ownerId: string, ids: string[]) {
+    const library = await this.getUploadLibrary(ownerId);
+    if (!library) {
+      return ids;
+    }
+    return [...new Set([...ids, ...(await this.assetRepository.getLibraryCompanionIds(library.id, ids))])];
+  }
+
+  /** moves a library file and its sidecar to the trash of the file share, which removes old files by itself */
+  protected async moveToLibraryTrash(importPath: string, trashPath: string, filePath: string) {
+    const target = join(trashPath, relative(importPath, filePath));
+    for (const suffix of ['', '.xmp']) {
+      const source = `${filePath}${suffix}`;
+      if (!(await this.storageRepository.checkFileExists(source))) {
+        continue;
+      }
+      // same naming as the recycle module of Samba
+      let destination = `${target}${suffix}`;
+      for (let i = 1; await this.storageRepository.checkFileExists(destination); i++) {
+        destination = join(dirname(target), `Copy #${i} of ${basename(target)}${suffix}`);
+      }
+      await this.moveLibraryFile(source, destination);
+    }
+  }
+
+  protected async moveLibraryFile(source: string, destination: string) {
+    this.storageRepository.mkdirSync(dirname(destination));
+    try {
+      await this.storageRepository.rename(source, destination);
+      return;
+    } catch (error: any) {
+      if (error.code !== 'EXDEV') {
+        throw error;
+      }
+    }
+
+    // hidden, so an incomplete copy is never picked up by a scan
+    const temporary = join(dirname(destination), `.${this.cryptoRepository.randomUUID()}.tmp`);
+    try {
+      await this.storageRepository.copyFile(source, temporary);
+      const [expected, actual] = await Promise.all([
+        this.cryptoRepository.hashFile(source),
+        this.cryptoRepository.hashFile(temporary),
+      ]);
+      if (!expected.equals(actual)) {
+        throw new Error(`Copy of ${source} does not match the original`);
+      }
+      const { atime, mtime } = await this.storageRepository.stat(source);
+      await this.storageRepository.utimes(temporary, atime, mtime);
+      await this.storageRepository.rename(temporary, destination);
+    } catch (error) {
+      await this.storageRepository.unlink(temporary);
+      throw error;
+    }
+    await this.storageRepository.unlink(source);
   }
 
   protected async addToSharedLink(sharedLink: AuthSharedLink, assetId: string) {

@@ -38,6 +38,8 @@ import { mimeTypes } from 'src/utils/mime-types.js';
 import { batched, findOrFail, handlePromiseError } from 'src/utils/misc.js';
 import { compareUtf8, requireAscending } from 'src/utils/ordered.js';
 
+type LibraryFile = { originalPath: string; checksum: Buffer; checksumAlgorithm: ChecksumAlgorithm };
+
 const UPLOAD_LIBRARY_JOB_SIZE = 1000;
 const UPLOAD_LIBRARY_BATCH_SIZE = 50;
 
@@ -370,6 +372,9 @@ export class LibraryService extends BaseService {
     }
 
     if (this.isUploadLibrary(library.id)) {
+      if (job.isTrash) {
+        return this.syncUploadLibraryTrash(library.id, path.resolve(library.importPaths[0]));
+      }
       return this.syncUploadLibraryFiles(library.ownerId, job);
     }
 
@@ -450,7 +455,7 @@ export class LibraryService extends BaseService {
           originalFileName: parse(path).base,
           isExternal: true,
         });
-        await this.assetRepository.setOnline([match.id]);
+        await this.assetRepository.setLibraryFilesPresent([match.id]);
         return match.id;
       }
     }
@@ -470,6 +475,119 @@ export class LibraryService extends BaseService {
       await this.eventRepository.emit('AssetCreate', { asset: { id, ownerId } });
     }
     return id;
+  }
+
+  @OnEvent({ name: 'AssetTrashAll' })
+  async onAssetTrashAll({ userId }: ArgOf<'AssetTrashAll'>) {
+    await this.onUploadLibraryTrashChange(userId);
+  }
+
+  @OnEvent({ name: 'AssetRestoreAll' })
+  async onAssetRestoreAll({ userId }: ArgOf<'AssetRestoreAll'>) {
+    await this.onUploadLibraryTrashChange(userId);
+  }
+
+  private async onUploadLibraryTrashChange(userId: string) {
+    const library = await this.getUploadLibrary(userId);
+    if (library) {
+      await this.queueUploadLibraryTrash(library.id);
+    }
+  }
+
+  private async queueUploadLibraryTrash(libraryId: string) {
+    if (this.configRepository.getEnv().storage.uploadLibraryTrash) {
+      await this.jobRepository.queue({ name: JobName.LibrarySyncFiles, data: { libraryId, paths: [], isTrash: true } });
+    }
+  }
+
+  // files of trashed photos are moved to the trash of the share, files of restored photos back to where they were
+  private async syncUploadLibraryTrash(libraryId: string, importPath: string) {
+    const { uploadLibraryTrash: trashPath } = this.configRepository.getEnv().storage;
+    if (!trashPath) {
+      return JobStatus.Skipped;
+    }
+
+    for (const { id } of await this.assetRepository.getLibraryTrashChanges(libraryId)) {
+      await this.databaseRepository.withLock(DatabaseLock.StorageTemplateMigration, async () => {
+        const [file] = await this.assetRepository.getLibraryTrashChanges(libraryId, id);
+        if (!file || !file.originalPath.startsWith(`${importPath}/`)) {
+          return;
+        }
+
+        try {
+          if (!file.isOffline) {
+            await this.moveToLibraryTrash(importPath, trashPath, file.originalPath);
+            await this.assetRepository.updateAll([id], { isOffline: true });
+          } else if (await this.restoreFromLibraryTrash(importPath, trashPath, file)) {
+            await this.assetRepository.setLibraryFilesPresent([id]);
+          } else {
+            this.logger.warn(`Unable to restore ${file.originalPath}, it is not in the trash of the library`);
+            await this.assetRepository.updateAll([id], { deletedAt: new Date(), status: AssetStatus.Trashed });
+          }
+        } catch (error: any) {
+          this.logger.error(`Error moving ${file.originalPath} to or from the trash: ${error}`, error?.stack);
+        }
+      });
+    }
+
+    return JobStatus.Success;
+  }
+
+  private async restoreFromLibraryTrash(
+    importPath: string,
+    trashPath: string,
+    { originalPath, checksum, checksumAlgorithm }: LibraryFile,
+  ) {
+    if (await this.storageRepository.checkFileExists(originalPath)) {
+      return true;
+    }
+
+    const { dir, base } = parse(path.join(trashPath, path.relative(importPath, originalPath)));
+    const names = (await this.storageRepository.checkFileExists(dir)) ? await this.storageRepository.readdir(dir) : [];
+    const candidates = names.filter(
+      (name) =>
+        name === base || (name.endsWith(` of ${base}`) && /^Copy #\d+$/.test(name.slice(0, -` of ${base}`.length))),
+    );
+    for (const name of candidates.toReversed()) {
+      const source = path.join(dir, name);
+      if (checksumAlgorithm === ChecksumAlgorithm.sha1File) {
+        const actual = await this.cryptoRepository.hashFile(source);
+        if (!actual.equals(checksum)) {
+          continue;
+        }
+      }
+
+      await this.moveLibraryFile(source, originalPath);
+      const sidecar = path.join(dir, `${name}.xmp`);
+      const hasSidecar = await this.storageRepository.checkFileExists(sidecar);
+      if (hasSidecar && !(await this.storageRepository.checkFileExists(`${originalPath}.xmp`))) {
+        await this.moveLibraryFile(sidecar, `${originalPath}.xmp`);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  private async stackRawFiles(ownerId: string, libraryId: string) {
+    const rawExtensions = [...mimeTypes.rawExtensions, '.tif', '.tiff'];
+    const groups = await this.assetRepository.getUnstackedRawFiles(libraryId, rawExtensions);
+    const stackedIds = new Set<string>();
+    for (const ids of groups) {
+      if (ids.some((id) => stackedIds.has(id))) {
+        continue;
+      }
+      await this.stackRepository.create({ ownerId }, ids);
+      for (const id of ids) {
+        stackedIds.add(id);
+      }
+    }
+
+    if (stackedIds.size === 0) {
+      return;
+    }
+
+    this.logger.log(`Stacked ${stackedIds.size} photo and RAW files of library ${libraryId}`);
+    this.resourceRepository.send({ userIds: [ownerId], changed: [Resource.stacks(), Resource.assets()] });
   }
 
   private async getUnidentifiedPaths(libraryId: string) {
@@ -742,10 +860,18 @@ export class LibraryService extends BaseService {
           break;
         }
         case LibraryChange.Offline: {
+          if (isUploadLibrary) {
+            await this.assetRepository.setLibraryFilesMissing(items, startedAt);
+            break;
+          }
           await this.assetRepository.setOffline(items, startedAt);
           break;
         }
         case LibraryChange.Online: {
+          if (isUploadLibrary) {
+            await this.assetRepository.setLibraryFilesPresent(items);
+            break;
+          }
           await this.assetRepository.setOnline(items);
           break;
         }
@@ -760,6 +886,8 @@ export class LibraryService extends BaseService {
     }
 
     if (isUploadLibrary) {
+      await this.queueUploadLibraryTrash(library.id);
+      await this.stackRawFiles(library.ownerId, library.id);
       await this.queueUploadLibraryFiles(library.id, imports);
       await this.queueUploadLibraryFiles(library.id, await this.getUnidentifiedPaths(library.id));
     }

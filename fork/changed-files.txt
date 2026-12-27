@@ -6,7 +6,10 @@ repositories/config.repository.js
 repositories/move.repository.js
 services/asset-media.service.js
 services/asset-upload.service.js
+services/asset.service.js
 services/base.service.js
 services/library.service.js
 services/storage-template.service.js
+services/trash.service.js
 utils/database.js
+utils/mime-types.js

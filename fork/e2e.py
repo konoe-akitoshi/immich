@@ -184,6 +184,10 @@ try:
         restore(x); check("and restored with it", sh(f"ls {D} | grep -c '^f'") == "2" and rows('"deletedAt" is not null') == "0")
         call("DELETE", "/assets", {"ids": [x], "force": True}); time.sleep(1); idle()
         check("permanent deletion also leaves both in the share's trash", sh(f"ls {D} | grep -c '^f'; true") == "0" and sh(f"ls {D.replace('photo', 'photo/.recycle')} | grep -c '^f'") == "2" and rows("""status='deleted'""") == "0")
+        for k in range(120): put(f"/mnt/photo/2023/2023-03-03/n{k}.jpg", jpg(100 + k))
+        for _ in range(4): call("POST", f"/libraries/{lib}/scan"); time.sleep(0.4)
+        time.sleep(1); idle()
+        check("overlapping scans register a file once", sql("""select count(*), count(distinct "originalPath"), count(*) filter (where "checksumAlgorithm" = 'sha1') from asset where "originalPath" like '%/n%.jpg'""") == "120|120|120", sql("""select count(*), count(distinct "originalPath") from asset where "originalPath" like '%/n%.jpg'"""))
     else:
         a = jpg(2); ia = upload(a, "IMG_1.jpg")["id"]; idle()
         want = "/mnt/photo/2026/2026-12-27/IMG_1.jpg"

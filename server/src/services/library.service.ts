@@ -443,6 +443,11 @@ export class LibraryService extends BaseService {
   private async syncUploadLibraryFile(ownerId: string, libraryId: string, path: string, assetId?: string) {
     const checksum = await this.cryptoRepository.hashFile(path);
     const match = await this.assetRepository.getLibraryFileByChecksum(libraryId, checksum);
+    if (!assetId && match?.originalPath === path) {
+      // registered by another scan in the meantime
+      return;
+    }
+
     const isCopy = !!match && match.id !== assetId;
 
     if (!assetId && isCopy && match.status !== AssetStatus.Deleted) {

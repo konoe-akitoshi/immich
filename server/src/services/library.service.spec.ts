@@ -293,6 +293,15 @@ describe(LibraryService.name, () => {
         expect(mocks.asset.createAll).not.toHaveBeenCalled();
       });
 
+      it('should not register a file again that another scan has just registered', async () => {
+        mocks.asset.getLibraryFileByChecksum.mockResolvedValue(file);
+        mocks.storage.checkFileExists.mockResolvedValue(true);
+
+        await sut.handleSyncFiles({ libraryId: library.id, paths: [file.originalPath] });
+
+        expect(mocks.asset.createAll).not.toHaveBeenCalled();
+      });
+
       it('should import additional copies of a file', async () => {
         mocks.asset.getLibraryFileByChecksum.mockResolvedValue(file);
         mocks.storage.checkFileExists.mockResolvedValue(true);

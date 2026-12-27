@@ -9,10 +9,9 @@ services:
       DB_PASSWORD: local-test-only
       DB_DATABASE_NAME: immich
       REDIS_HOSTNAME: valkey
-      IMMICH_UPLOAD_LIBRARY_TRASH: /mnt/recycle
       IMMICH_UPLOAD_LIBRARY_ID: ${UPLOAD_LIBRARY_ID:-00000000-0000-4000-8000-000000000000}
     ports: ["127.0.0.1:${TEST_PORT:-22283}:2283"]
-    volumes: [data:/data, photo:/mnt/photo, trash:/mnt/recycle]
+    volumes: [data:/data, photo:/mnt/photo]
     restart: on-failure
     depends_on:
       db: {condition: service_healthy}
@@ -23,4 +22,4 @@ services:
     shm_size: 256mb
   valkey:
     image: docker.io/valkey/valkey:9@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7
-volumes: {data: {}, photo: {}, trash: {}}
+volumes: {data: {}, photo: {}}

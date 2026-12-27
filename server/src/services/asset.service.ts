@@ -416,9 +416,8 @@ export class AssetService extends BaseService {
   }
 
   private async trashLibraryFile({ libraryId, ownerId, originalPath }: AssetTrashFile) {
-    const { uploadLibraryTrash } = this.configRepository.getEnv().storage;
-    const library = libraryId && uploadLibraryTrash ? await this.getUploadLibrary(ownerId) : undefined;
-    if (!library || !uploadLibraryTrash || library.id !== libraryId) {
+    const library = libraryId ? await this.getUploadLibrary(ownerId) : undefined;
+    if (!library || library.id !== libraryId) {
       return false;
     }
 
@@ -427,7 +426,7 @@ export class AssetService extends BaseService {
       return false;
     }
 
-    await this.moveToLibraryTrash(importPath, uploadLibraryTrash, originalPath);
+    await this.moveToLibraryTrash(importPath, originalPath);
     return true;
   }
 

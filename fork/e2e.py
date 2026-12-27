@@ -149,9 +149,9 @@ try:
         mov = base64.b64decode(sh("base64 -w0 /tmp/m.mov")); im = upload(mov, "LIVE.mov")["id"]; il = upload(jpg(10), "LIVE.jpg", livePhotoVideoId=im)["id"]; idle(); scan()
         check("both parts of a live photo are stored together", path_of(il).startswith("/mnt/photo/2026/") and path_of(im).rsplit("/", 1)[0] == path_of(il).rsplit("/", 1)[0], path_of(im))
         check("and stay one item", rows() == "3" and rows(f"""id='{im}' and visibility='hidden'""") == "1", rows())
-        call("DELETE", "/assets", {"ids": [il], "force": True}); time.sleep(1); idle(); check("deleting it removes both parts", rows() == "1" and sh("find /mnt/photo -name 'LIVE*' | wc -l") == "0", rows())
+        call("DELETE", "/assets", {"ids": [il], "force": True}); time.sleep(1); idle(); check("deleting it removes both parts", rows() == "1" and sh("find /mnt/photo -name 'LIVE*' -not -path '*/.recycle/*' | wc -l") == "0", rows())
     elif PART == "trash":
-        P, T = "/mnt/photo/2020/2020-01-01/old.jpg", "/mnt/recycle/2020/2020-01-01/old.jpg"; io_ = sql("select id from asset"); h = hashlib.sha1(old).hexdigest()
+        P, T = "/mnt/photo/2020/2020-01-01/old.jpg", "/mnt/photo/.recycle/2020/2020-01-01/old.jpg"; io_ = sql("select id from asset"); h = hashlib.sha1(old).hexdigest()
         state = lambda i=io_: sql(f"""select status, "isOffline", "deletedAt" is not null from asset where id='{i}'""")
         trash = lambda *i: (call("DELETE", "/assets", {"ids": list(i), "force": False}), time.sleep(1), idle())
         restore = lambda *i: (call("POST", "/trash/restore/assets", {"ids": list(i)}), time.sleep(1), idle())
@@ -183,7 +183,7 @@ try:
         x = sid("f100.jpg"); trash(x); check("the RAW file is trashed with its photo", sh(f"ls {D} | grep -c '^f'; true") == "0")
         restore(x); check("and restored with it", sh(f"ls {D} | grep -c '^f'") == "2" and rows('"deletedAt" is not null') == "0")
         call("DELETE", "/assets", {"ids": [x], "force": True}); time.sleep(1); idle()
-        check("permanent deletion also leaves both in the share's trash", sh(f"ls {D} | grep -c '^f'; true") == "0" and sh(f"ls {D.replace('photo', 'recycle')} | grep -c '^f'") == "2" and rows("""status='deleted'""") == "0")
+        check("permanent deletion also leaves both in the share's trash", sh(f"ls {D} | grep -c '^f'; true") == "0" and sh(f"ls {D.replace('photo', 'photo/.recycle')} | grep -c '^f'") == "2" and rows("""status='deleted'""") == "0")
     else:
         a = jpg(2); ia = upload(a, "IMG_1.jpg")["id"]; idle()
         want = "/mnt/photo/2026/2026-12-27/IMG_1.jpg"
@@ -225,9 +225,9 @@ try:
 
         oldid = sql("""select id from asset where "originalPath" like '%/old.jpg'""")
         call("DELETE", "/assets", {"ids": [ib, oldid], "force": False}); pb = path_of(ib); scan()
-        check("photos in the trash leave the folder", not has(pb) and has(pb.replace("/mnt/photo", "/mnt/recycle")) and has("/mnt/recycle/2020/2020-01-01/old.jpg") and not has("/mnt/photo/2020/2020-01-01/old.jpg"))
+        check("photos in the trash leave the folder", not has(pb) and has(pb.replace("/mnt/photo", "/mnt/photo/.recycle")) and has("/mnt/photo/.recycle/2020/2020-01-01/old.jpg") and not has("/mnt/photo/2020/2020-01-01/old.jpg"))
         call("POST", "/trash/empty"); time.sleep(1); idle(); scan()
-        check("emptying the trash removes them from Immich, the share keeps them for its own purge", not has(pb) and has("/mnt/recycle/2020/2020-01-01/old.jpg") and rows() == str(n + 38), rows())
+        check("emptying the trash removes them from Immich, the share keeps them for its own purge", not has(pb) and has("/mnt/photo/.recycle/2020/2020-01-01/old.jpg") and rows() == str(n + 38), rows())
 
     check("all files are regular library files", rows('"isExternal" and "libraryId" is not null') == rows() and rows("\"checksumAlgorithm\"='sha1-path'") == "0")
     errors = [l for l in compose("logs", "server").splitlines() if ("ERROR" in l or "FATAL" in l) and "is empty" not in l and "unavailable or empty" not in l]

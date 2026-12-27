@@ -445,9 +445,13 @@ export class BaseService {
     return [...new Set([...ids, ...(await this.assetRepository.getLibraryCompanionIds(library.id, ids))])];
   }
 
-  /** moves a library file and its sidecar to the trash of the file share, which removes old files by itself */
-  protected async moveToLibraryTrash(importPath: string, trashPath: string, filePath: string) {
-    const target = join(trashPath, relative(importPath, filePath));
+  /** where a library file goes when it is trashed; the file share uses the same folder and removes old files from it */
+  protected getLibraryTrashPath(importPath: string, filePath: string) {
+    return join(importPath, '.recycle', relative(importPath, filePath));
+  }
+
+  protected async moveToLibraryTrash(importPath: string, filePath: string) {
+    const target = this.getLibraryTrashPath(importPath, filePath);
     for (const suffix of ['', '.xmp']) {
       const source = `${filePath}${suffix}`;
       if (!(await this.storageRepository.checkFileExists(source))) {
@@ -464,34 +468,7 @@ export class BaseService {
 
   protected async moveLibraryFile(source: string, destination: string) {
     this.storageRepository.mkdirSync(dirname(destination));
-    try {
-      await this.storageRepository.rename(source, destination);
-      return;
-    } catch (error: any) {
-      if (error.code !== 'EXDEV') {
-        throw error;
-      }
-    }
-
-    // hidden, so an incomplete copy is never picked up by a scan
-    const temporary = join(dirname(destination), `.${this.cryptoRepository.randomUUID()}.tmp`);
-    try {
-      await this.storageRepository.copyFile(source, temporary);
-      const [expected, actual] = await Promise.all([
-        this.cryptoRepository.hashFile(source),
-        this.cryptoRepository.hashFile(temporary),
-      ]);
-      if (!expected.equals(actual)) {
-        throw new Error(`Copy of ${source} does not match the original`);
-      }
-      const { atime, mtime } = await this.storageRepository.stat(source);
-      await this.storageRepository.utimes(temporary, atime, mtime);
-      await this.storageRepository.rename(temporary, destination);
-    } catch (error) {
-      await this.storageRepository.unlink(temporary);
-      throw error;
-    }
-    await this.storageRepository.unlink(source);
+    await this.storageRepository.rename(source, destination);
   }
 
   protected async addToSharedLink(sharedLink: AuthSharedLink, assetId: string) {

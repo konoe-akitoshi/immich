@@ -495,18 +495,11 @@ export class LibraryService extends BaseService {
   }
 
   private async queueUploadLibraryTrash(libraryId: string) {
-    if (this.configRepository.getEnv().storage.uploadLibraryTrash) {
-      await this.jobRepository.queue({ name: JobName.LibrarySyncFiles, data: { libraryId, paths: [], isTrash: true } });
-    }
+    await this.jobRepository.queue({ name: JobName.LibrarySyncFiles, data: { libraryId, paths: [], isTrash: true } });
   }
 
   // files of trashed photos are moved to the trash of the share, files of restored photos back to where they were
   private async syncUploadLibraryTrash(libraryId: string, importPath: string) {
-    const { uploadLibraryTrash: trashPath } = this.configRepository.getEnv().storage;
-    if (!trashPath) {
-      return JobStatus.Skipped;
-    }
-
     for (const { id } of await this.assetRepository.getLibraryTrashChanges(libraryId)) {
       await this.databaseRepository.withLock(DatabaseLock.StorageTemplateMigration, async () => {
         const [file] = await this.assetRepository.getLibraryTrashChanges(libraryId, id);
@@ -516,9 +509,9 @@ export class LibraryService extends BaseService {
 
         try {
           if (!file.isOffline) {
-            await this.moveToLibraryTrash(importPath, trashPath, file.originalPath);
+            await this.moveToLibraryTrash(importPath, file.originalPath);
             await this.assetRepository.updateAll([id], { isOffline: true });
-          } else if (await this.restoreFromLibraryTrash(importPath, trashPath, file)) {
+          } else if (await this.restoreFromLibraryTrash(importPath, file)) {
             await this.assetRepository.setLibraryFilesPresent([id]);
           } else {
             this.logger.warn(`Unable to restore ${file.originalPath}, it is not in the trash of the library`);
@@ -535,14 +528,13 @@ export class LibraryService extends BaseService {
 
   private async restoreFromLibraryTrash(
     importPath: string,
-    trashPath: string,
     { originalPath, checksum, checksumAlgorithm }: LibraryFile,
   ) {
     if (await this.storageRepository.checkFileExists(originalPath)) {
       return true;
     }
 
-    const { dir, base } = parse(path.join(trashPath, path.relative(importPath, originalPath)));
+    const { dir, base } = parse(this.getLibraryTrashPath(importPath, originalPath));
     const names = (await this.storageRepository.checkFileExists(dir)) ? await this.storageRepository.readdir(dir) : [];
     const candidates = names.filter(
       (name) =>
@@ -602,7 +594,8 @@ export class LibraryService extends BaseService {
       return true;
     }
     const entries = await Promise.all(validImportPaths.map((importPath) => this.storageRepository.readdir(importPath)));
-    return entries.some((names) => names.length === 0);
+    // the trash folder alone does not count
+    return entries.some((names) => names.every((name) => name.startsWith('.')));
   }
 
   private async validateImportPath(importPath: string): Promise<ValidateLibraryImportPathResponseDto> {
